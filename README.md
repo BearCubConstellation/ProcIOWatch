@@ -1,29 +1,39 @@
 # ProcIOWatch
 
-ProcIOWatch is a small Windows desktop utility for watching per-process I/O activity in real time.
+轻量的 Windows 进程 I/O 监视器。打开即可查看哪些进程正在读写，以及每个进程自启动以来的累计读写量。程序使用 WinForms 和 Windows 自带的进程计数器，无需第三方库或后台服务。
 
-![ProcIOWatch home screen](.screenshot/home.png)
+![ProcIOWatch 主界面，按合计速率从高到低排列进程](.screenshot/home.png)
 
-## Features
+截图使用示例数据，实际可见的进程取决于运行环境和访问权限。
 
-- Shows process ID, process name, total read/write bytes, and current read/write rates.
-- Sorts processes by total I/O rate so the busiest processes are easy to spot.
-- Supports filtering by process name or PID.
-- Lets you adjust the refresh interval and pause live updates.
+## 快速使用
 
-## Requirements
+- **定位高负载进程**　默认按合计速率降序排列。蓝色条越长，表示该进程的读写速率之和越接近当前列表的最高值。
+- **切换排序**　点击任意列标题，再次点击可反转顺序。速率和累计量按实际数值排序，刷新时保留排序方式。
+- **搜索进程**　按 `Ctrl+F`，输入进程名或 PID 的一部分。名称匹配忽略大小写，按 `Esc` 清空搜索。顶部汇总只统计符合筛选条件的进程。
+- **暂停查看**　点击“暂停”或按 `F6` 停止采样。暂停时仍可搜索和排序，再按一次即可继续。
+- **调整间隔**　默认每秒采样一次，可设置为 0.5 至 60 秒。长时间观察时可适当调大间隔，减少采集次数。
 
-- Windows
-- .NET Framework with Windows Forms support
+例如，暂停后搜索 `msedge`，下图中有 5 个匹配进程，其中 2 个在上一个采样间隔内发生了读写。
 
-## Build
+![暂停监测后筛选同名进程，顶部汇总随筛选更新](.screenshot/filtered.png)
 
-Compile the source file with the C# compiler:
+## 如何读取数据
+
+Windows 的进程 I/O 计数涵盖文件、网络和设备等读写，不能直接换算成物理磁盘吞吐量。累计值从进程启动时算起，单位按 1024 进位。
+
+- **速率**取相邻两次有效采样的字节差，除以实际经过的秒数。首次采样、恢复监测、进程重启或计数回退时，程序先显示 `—`，等下一次有效采样再计算。已测得的零速率显示为 `0 B/s`。
+- **活跃进程**指当前筛选结果中，在最近一次采样间隔内有读取或写入的进程。
+- **底栏**显示匹配数量、可读取总数、无法读取的数量和最近一次成功采样的时间。系统保护、权限限制或进程刚好退出都可能导致计数器无法读取，这些进程不计入汇总。
+
+## 编译运行
+
+在安装了 .NET Framework 4.5 或更高版本的 Windows 上，进入项目目录后用 PowerShell 执行以下命令。
 
 ```powershell
-csc /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll DiskIoMonitor.cs
+$csc = "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+& $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll DiskIoMonitor.cs
+.\DiskIoMonitor.exe
 ```
 
-## Notes
-
-Some system or protected processes may not expose I/O counters to the current user. ProcIOWatch skips those processes and shows the denied count in the status bar.
+编译后可单独复制 `DiskIoMonitor.exe` 到满足运行条件的电脑上使用。
