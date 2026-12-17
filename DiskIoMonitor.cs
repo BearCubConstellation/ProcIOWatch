@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -32,13 +31,6 @@ namespace DiskIoMonitor
 
     sealed class MainForm : Form
     {
-        static readonly Color Ink = Color.FromArgb(25, 40, 62);
-        static readonly Color Muted = Color.FromArgb(86, 103, 126);
-        static readonly Color Blue = Color.FromArgb(36, 94, 220);
-        static readonly Color Teal = Color.FromArgb(0, 125, 109);
-        static readonly Color Violet = Color.FromArgb(107, 74, 193);
-        static readonly Color Line = Color.FromArgb(228, 234, 242);
-        static readonly Color Tint = Color.FromArgb(245, 248, 252);
         static readonly string[] Units = { "B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB" };
 
         readonly ProcessGrid grid = new ProcessGrid();
@@ -48,11 +40,20 @@ namespace DiskIoMonitor
         readonly Timer timer = new Timer();
         readonly List<Row> visible = new List<Row>();
         readonly float scale;
-        readonly Font titleFont, numberFont, boldFont;
+        readonly Label filterLabel = new Label { Text = "筛选", TextAlign = ContentAlignment.MiddleLeft };
+        readonly Label intervalLabel = new Label { Text = "刷新间隔", TextAlign = ContentAlignment.MiddleLeft };
+        readonly Label secondsLabel = new Label { Text = "秒", TextAlign = ContentAlignment.MiddleLeft };
+        readonly StatusStrip status = new StatusStrip();
+        readonly ToolStripStatusLabel state = new ToolStripStatusLabel();
+        readonly ToolStripStatusLabel counts = new ToolStripStatusLabel { Spring = true };
+        readonly ToolStripStatusLabel unreadable = new ToolStripStatusLabel();
+        readonly ToolStripStatusLabel totalRate = new ToolStripStatusLabel();
+        readonly ToolStripStatusLabel readRate = new ToolStripStatusLabel();
+        readonly ToolStripStatusLabel writeRate = new ToolStripStatusLabel();
         Sample sample = new Sample();
         int sortColumn = 2, generation;
         bool descending = true, paused, busy, failed, reset = true;
-        double read, write, peak;
+        double read, write;
         int active, measured;
 
         int Px(int value) { return (int)Math.Round(value * scale); }
@@ -61,33 +62,23 @@ namespace DiskIoMonitor
         {
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96f;
             AutoScaleMode = AutoScaleMode.None;
-            DoubleBuffered = true;
-            ResizeRedraw = true;
-            Text = "ProcIOWatch  ·  进程 I/O 监视器";
+            SuspendLayout();
+            Text = "ProcIOWatch";
             ShowIcon = false;
-            BackColor = Color.White;
-            ForeColor = Ink;
             Font = new Font("Microsoft YaHei UI", 9f);
-            titleFont = new Font("Segoe UI", 14f, FontStyle.Bold);
-            numberFont = new Font("Segoe UI Semibold", 16f);
-            boldFont = new Font("Segoe UI Semibold", 10f);
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = SizeFromClientSize(new Size(Px(830), Px(380)));
             var area = Screen.FromPoint(Cursor.Position).WorkingArea;
             var frame = SizeFromClientSize(Size.Empty);
-            ClientSize = new Size(Math.Min(Px(1040), area.Width - frame.Width),
-                Math.Min(Px(604), area.Height - frame.Height));
+            ClientSize = new Size(Math.Min(Px(960), area.Width - frame.Width),
+                Math.Min(Px(554), area.Height - frame.Height));
 
-            filterBox.BorderStyle = BorderStyle.None;
-            filterBox.AccessibleName = "搜索进程名或 PID";
-            filterBox.HandleCreated += delegate { NativeMethods.SetCue(filterBox.Handle, 0x1501, new IntPtr(1), "搜索进程名或 PID"); };
+            filterBox.AccessibleName = "筛选进程名或 PID";
+            filterBox.HandleCreated += delegate { NativeMethods.SetCue(filterBox.Handle, 0x1501, new IntPtr(1), "进程名称或 PID"); };
             filterBox.TextChanged += delegate { UpdateView(true); };
-            filterBox.GotFocus += delegate { Invalidate(); };
-            filterBox.LostFocus += delegate { Invalidate(); };
 
             intervalBox.AccessibleName = "刷新间隔（秒）";
-            intervalBox.BorderStyle = BorderStyle.None;
-            intervalBox.TextAlign = HorizontalAlignment.Center;
+            intervalBox.TextAlign = HorizontalAlignment.Right;
             intervalBox.DecimalPlaces = 1;
             intervalBox.Minimum = 0.5M;
             intervalBox.Maximum = 60;
@@ -96,71 +87,65 @@ namespace DiskIoMonitor
             timer.Interval = 1000;
             intervalBox.ValueChanged += delegate { timer.Interval = (int)(intervalBox.Value * 1000); };
 
-            pauseButton.Text = "暂停";
-            pauseButton.BackColor = Blue;
-            pauseButton.ForeColor = Color.White;
-            pauseButton.Cursor = Cursors.Hand;
-            pauseButton.FlatStyle = FlatStyle.Flat;
-            pauseButton.FlatAppearance.BorderSize = 0;
+            pauseButton.Text = "暂停 (F6)";
+            pauseButton.UseVisualStyleBackColor = true;
             pauseButton.Click += delegate { TogglePause(); };
 
+            status.Font = Font;
+            status.RenderMode = ToolStripRenderMode.System;
+            status.SizingGrip = false;
+            status.Padding = Padding.Empty;
+            status.ShowItemToolTips = true;
+            unreadable.LinkBehavior = LinkBehavior.HoverUnderline;
+            unreadable.LinkColor = SystemColors.HotTrack;
+            unreadable.Click += delegate { ShowFailures(); };
+            status.Items.AddRange(new ToolStripItem[] { state, counts, unreadable, totalRate, readRate, writeRate });
+            foreach (ToolStripStatusLabel item in status.Items)
+            {
+                item.TextAlign = ContentAlignment.MiddleLeft;
+                item.Margin = new Padding(Px(5), Px(3), 0, Px(3));
+                if (item != writeRate) item.BorderSides = ToolStripStatusLabelBorderSides.Right;
+                if (item == counts || item == unreadable) continue;
+                item.AutoSize = false;
+                item.Size = new Size(Px(126), Math.Max(Font.Height, Px(18)));
+            }
+            UpdateStatus();
+
+            ConfigureGrid(grid);
             grid.VirtualMode = true;
-            grid.ReadOnly = true;
-            grid.AllowUserToAddRows = false;
-            grid.AllowUserToDeleteRows = false;
-            grid.AllowUserToResizeRows = false;
             grid.MultiSelect = false;
-            grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
             grid.ScrollBars = ScrollBars.Vertical;
-            grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
-            grid.RowHeadersVisible = false;
-            grid.BorderStyle = BorderStyle.None;
-            grid.BackgroundColor = Color.White;
-            grid.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
-            grid.GridColor = Line;
-            grid.EnableHeadersVisualStyles = false;
-            grid.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
-            grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
-            grid.ColumnHeadersHeight = Px(36);
-            grid.RowTemplate.Height = Px(32);
-            grid.DefaultCellStyle.ForeColor = Ink;
-            grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(220, 233, 255);
-            grid.DefaultCellStyle.SelectionForeColor = Ink;
-            grid.ColumnHeadersDefaultCellStyle.BackColor = Tint;
-            grid.ColumnHeadersDefaultCellStyle.ForeColor = Muted;
-            grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = Tint;
-            grid.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
-            grid.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
-            AddColumn("进程名称", 220, 140, Ink);
-            AddColumn("PID", 76, 70, Muted);
-            AddColumn("合计速率", 158, 120, Blue);
-            AddColumn("读取速率", 142, 112, Teal);
-            AddColumn("写入速率", 142, 112, Violet);
-            AddColumn("累计读取", 130, 104, Muted);
-            AddColumn("累计写入", 130, 104, Muted);
-            grid.Columns[2].DefaultCellStyle.Font = boldFont;
+            AddColumn("进程名称", 220, 140);
+            AddColumn("PID", 76, 70);
+            AddColumn("合计速率", 134, 112);
+            AddColumn("读取速率", 134, 112);
+            AddColumn("写入速率", 134, 112);
+            AddColumn("累计读取", 122, 104);
+            AddColumn("累计写入", 122, 104);
             grid.Columns[sortColumn].HeaderCell.SortGlyphDirection = SortOrder.Descending;
             grid.CellValueNeeded += CellValue;
+            grid.CellToolTipTextNeeded += CellToolTip;
             grid.CellFormatting += delegate(object sender, DataGridViewCellFormattingEventArgs e)
             {
                 if (e.RowIndex >= 0 && e.RowIndex < visible.Count && e.ColumnIndex >= 2 && e.ColumnIndex <= 4)
                 {
                     Row row = visible[e.RowIndex];
                     double rate = e.ColumnIndex == 2 ? row.TotalRate : e.ColumnIndex == 3 ? row.ReadRate : row.WriteRate;
-                    if (rate == 0) e.CellStyle.ForeColor = Muted;
+                    if (rate == 0) e.CellStyle.ForeColor = SystemColors.GrayText;
                 }
             };
-            grid.CellPainting += PaintRate;
             grid.ColumnHeaderMouseClick += SortByColumn;
             grid.Paint += delegate(object sender, PaintEventArgs e)
             {
                 if (visible.Count != 0) return;
-                string message = failed ? "采集失败，等待重试" : sample.Time == null ? "正在采集…" :
+                string message = failed ? "采集失败，等待重试" : !sample.TimeUtc.HasValue ? "正在采集…" :
                     sample.Rows.Count == 0 ? "暂无可读取的进程" : "没有匹配的进程，按 Esc 清空搜索";
-                DrawText(e.Graphics, message, Font, Muted, grid.ClientRectangle, TextFormatFlags.HorizontalCenter);
+                TextRenderer.DrawText(e.Graphics, message, Font, grid.ClientRectangle, SystemColors.GrayText,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             };
 
-            Controls.AddRange(new Control[] { filterBox, intervalBox, pauseButton, grid });
+            Controls.AddRange(new Control[] { filterLabel, filterBox, intervalLabel, intervalBox, secondsLabel, pauseButton, grid, status });
+            ResumeLayout(true);
             timer.Tick += delegate { RefreshData(); };
             Shown += delegate { timer.Start(); RefreshData(); };
         }
@@ -170,93 +155,108 @@ namespace DiskIoMonitor
             base.OnLayout(e);
             if (grid == null || grid.Parent == null) return;
             int w = ClientSize.Width;
-            pauseButton.SetBounds(w - Px(106), Px(15), Px(86), Px(34));
-            intervalBox.SetBounds(w - Px(212), Px(32) - intervalBox.Height / 2, Px(68), intervalBox.Height);
-            int left = Math.Max(Px(310), w - Px(594));
-            filterBox.SetBounds(left + Px(34), Px(32) - filterBox.Height / 2, w - Px(354) - left, filterBox.Height);
-            grid.SetBounds(0, Px(150), w, ClientSize.Height - Px(184));
+            int top = Math.Max(Px(40), filterBox.Height + Px(14));
+            filterLabel.SetBounds(Px(10), 0, Px(36), top);
+            filterBox.SetBounds(Px(46), (top - filterBox.Height) / 2, Px(240), filterBox.Height);
+            intervalLabel.SetBounds(w - Px(272), 0, Px(62), top);
+            intervalBox.SetBounds(w - Px(210), (top - intervalBox.Height) / 2, Px(64), intervalBox.Height);
+            secondsLabel.SetBounds(w - Px(141), 0, Px(24), top);
+            pauseButton.SetBounds(w - Px(102), Px(6), Px(92), top - Px(12));
+            grid.SetBounds(0, top, w, ClientSize.Height - top - status.Height);
         }
 
-        static void DrawText(Graphics g, string text, Font font, Color color, Rectangle rect, TextFormatFlags alignment)
+        void UpdateStatus()
         {
-            TextRenderer.DrawText(g, text, font, rect, color, alignment | TextFormatFlags.VerticalCenter |
-                TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            state.Text = (paused ? "已暂停" : failed ? "重试中" : "监测中") + "  " +
+                (sample.TimeUtc.HasValue ? sample.TimeUtc.Value.ToLocalTime().ToString("HH:mm:ss") : "—");
+            counts.Text = string.Format("进程 {0} / {1}    活跃 {2}", visible.Count,
+                sample.Rows.Count, measured == 0 ? "—" : active.ToString());
+            unreadable.Text = "无法读取 " + sample.Failures.Count;
+            unreadable.IsLink = sample.Failures.Count > 0;
+            unreadable.ToolTipText = unreadable.IsLink ? "查看无法读取的进程和失败原因" : "";
+            totalRate.Text = "合计 " + (measured == 0 ? "—" : FormatRate(read + write));
+            readRate.Text = "读取 " + (measured == 0 ? "—" : FormatRate(read));
+            writeRate.Text = "写入 " + (measured == 0 ? "—" : FormatRate(write));
         }
 
-        void Box(Graphics g, Rectangle rect, Color fill, Color edge, int radius)
+        void ConfigureGrid(ProcessGrid table)
         {
-            int d = Px(radius * 2);
-            using (var path = new GraphicsPath())
-            using (var brush = new SolidBrush(fill))
-            using (var pen = new Pen(edge, scale))
+            table.ReadOnly = true;
+            table.AllowUserToAddRows = false;
+            table.AllowUserToDeleteRows = false;
+            table.AllowUserToResizeRows = false;
+            table.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            table.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            table.RowHeadersVisible = false;
+            table.BorderStyle = BorderStyle.Fixed3D;
+            table.BackgroundColor = SystemColors.Window;
+            table.CellBorderStyle = DataGridViewCellBorderStyle.SingleVertical;
+            table.GridColor = SystemColors.ControlLight;
+            table.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+            table.ColumnHeadersHeight = Math.Max(Px(26), Font.Height + Px(7));
+            table.RowTemplate.Height = Math.Max(Px(23), Font.Height + Px(4));
+            table.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
+        }
+
+        void ShowFailures()
+        {
+            var snapshot = sample;
+            if (snapshot.Failures.Count == 0) return;
+            using (var dialog = new Form())
             {
-                path.AddArc(rect.Left, rect.Top, d, d, 180, 90);
-                path.AddArc(rect.Right - d, rect.Top, d, d, 270, 90);
-                path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-                path.AddArc(rect.Left, rect.Bottom - d, d, d, 90, 90);
-                path.CloseFigure();
-                g.FillPath(brush, path);
-                g.DrawPath(pen, path);
+                dialog.Text = "无法读取的进程 (" + snapshot.Failures.Count + ")";
+                dialog.AutoScaleMode = AutoScaleMode.None;
+                dialog.Font = Font;
+                dialog.ShowIcon = false;
+                dialog.ShowInTaskbar = false;
+                dialog.StartPosition = FormStartPosition.CenterParent;
+                dialog.ClientSize = new Size(Px(490), Px(210));
+                dialog.MinimumSize = dialog.Size;
+                dialog.ClientSize = new Size(Px(610), Px(360));
+
+                var table = new ProcessGrid { Dock = DockStyle.Fill };
+                ConfigureGrid(table);
+                table.ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText;
+                table.Columns.Add("Name", "进程名称");
+                table.Columns.Add("Pid", "PID");
+                table.Columns.Add("Reason", "失败原因");
+                table.Columns.Add("Error", "错误码");
+                table.Columns[0].FillWeight = 160;
+                table.Columns[2].FillWeight = 270;
+                table.DefaultCellStyle.Padding = new Padding(Px(5), 0, Px(5), 0);
+                foreach (int index in new[] { 1, 3 })
+                {
+                    var column = table.Columns[index];
+                    column.ValueType = typeof(int);
+                    column.AutoSizeMode = DataGridViewAutoSizeColumnMode.None;
+                    column.Width = Px(78);
+                    column.HeaderCell.Style.Alignment = column.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+                }
+                var reasons = new Dictionary<int, string> { { 0, "系统未提供错误信息" } };
+                foreach (var failure in snapshot.Failures)
+                {
+                    string reason;
+                    if (!reasons.TryGetValue(failure.Error, out reason))
+                        reasons[failure.Error] = reason = new Win32Exception(failure.Error).Message;
+                    table.Rows.Add(failure.Name, failure.Pid, reason, failure.Error == 0 ? (int?)null : failure.Error);
+                }
+                table.Sort(table.Columns[1], ListSortDirection.Ascending);
+
+                var footer = new Panel { Dock = DockStyle.Bottom, Height = Px(42) };
+                var close = new Button { Text = "关闭", DialogResult = DialogResult.Cancel, Size = new Size(Px(82), Px(27)) };
+                var note = new Label { AutoSize = true, Left = Px(9), Top = (footer.Height - Font.Height) / 2,
+                    Text = "采样时间 " + snapshot.TimeUtc.Value.ToLocalTime().ToString("HH:mm:ss") + "    Ctrl+C 复制所选行" };
+                dialog.Controls.Add(table);
+                dialog.Controls.Add(footer);
+                close.Location = new Point(footer.Width - close.Width - Px(8), (footer.Height - close.Height) / 2);
+                close.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                footer.Controls.AddRange(new Control[] { note, close });
+                dialog.CancelButton = close;
+                dialog.ShowDialog(this);
             }
         }
 
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            var g = e.Graphics;
-            int w = ClientSize.Width, bottom = grid.Bottom;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            Box(g, new Rectangle(Px(20), Px(16), Px(32), Px(32)), Blue, Blue, 8);
-            using (var pen = new Pen(Color.White, 2 * scale))
-                g.DrawLines(pen, new[] { new Point(Px(24), Px(33)), new Point(Px(30), Px(33)),
-                    new Point(Px(34), Px(24)), new Point(Px(39), Px(40)), new Point(Px(43), Px(31)), new Point(Px(48), Px(31)) });
-            DrawText(g, "ProcIOWatch", titleFont, Ink, new Rectangle(Px(62), 0, Px(128), Px(64)), TextFormatFlags.Left);
-            var badge = new Rectangle(Px(196), Px(20), Px(72), Px(24));
-            var state = paused ? "已暂停" : failed ? "重试中" : "监测中";
-            bool live = !paused && !failed;
-            Color bg = live ? Color.FromArgb(226, 247, 239) : Color.FromArgb(255, 242, 214);
-            Color fg = live ? Teal : Color.FromArgb(155, 89, 10);
-            Box(g, badge, bg, bg, 12);
-            using (var dot = new SolidBrush(fg)) g.FillEllipse(dot, Px(206), Px(29), Px(6), Px(6));
-            DrawText(g, state, Font, fg, new Rectangle(Px(218), 0, Px(50), Px(64)), TextFormatFlags.Left);
-
-            int x = filterBox.Left - Px(34);
-            Box(g, new Rectangle(x, Px(15), filterBox.Width + Px(44), Px(34)), Color.White,
-                filterBox.Focused ? Blue : Color.LightSteelBlue, 6);
-            using (var pen = new Pen(Muted, scale * 1.5f))
-            {
-                g.DrawEllipse(pen, x + Px(11), Px(25), Px(11), Px(11));
-                g.DrawLine(pen, x + Px(20), Px(35), x + Px(25), Px(40));
-            }
-            DrawText(g, "刷新间隔", Font, Muted, new Rectangle(w - Px(290), 0, Px(60), Px(64)), TextFormatFlags.Left);
-            Box(g, new Rectangle(w - Px(220), Px(15), Px(100), Px(34)), Color.White, Color.LightSteelBlue, 6);
-            DrawText(g, "秒", Font, Muted, new Rectangle(w - Px(140), 0, Px(20), Px(64)), TextFormatFlags.Left);
-            g.SmoothingMode = SmoothingMode.None;
-            using (var pen = new Pen(Line))
-            {
-                g.DrawLine(pen, 0, Px(64), w, Px(64));
-                g.DrawLine(pen, 0, bottom, w, bottom);
-                for (int i = 1; i < 4; i++) g.DrawLine(pen, i * w / 4, Px(84), i * w / 4, Px(130));
-            }
-            Metric(g, 0, "合计速率", measured == 0 ? "—" : FormatRate(read + write), Blue);
-            Metric(g, 1, "读取速率", measured == 0 ? "—" : FormatRate(read), Teal);
-            Metric(g, 2, "写入速率", measured == 0 ? "—" : FormatRate(write), Violet);
-            Metric(g, 3, "活跃进程", measured == 0 ? "—" : active.ToString(), Ink);
-            var footer = new Rectangle(Px(20), bottom, w - Px(40), ClientSize.Height - bottom);
-            DrawText(g, string.Format("显示 {0} / {1} 个进程     ·     {2} 个无法读取", visible.Count, sample.Rows.Count,
-                sample.Denied), Font, Muted, footer, TextFormatFlags.Left);
-            DrawText(g, "上次采样   " + (sample.Time ?? "—"), Font, Muted, footer, TextFormatFlags.Right);
-        }
-
-        void Metric(Graphics g, int index, string label, string value, Color color)
-        {
-            int width = ClientSize.Width / 4;
-            int left = width * index + Px(20);
-            DrawText(g, label, Font, Muted, new Rectangle(left, Px(76), width - Px(30), Px(20)), TextFormatFlags.Left);
-            DrawText(g, value, numberFont, color, new Rectangle(left, Px(96), width - Px(30), Px(38)), TextFormatFlags.Left);
-        }
-
-        void AddColumn(string title, int weight, int minimum, Color color)
+        void AddColumn(string title, int weight, int minimum)
         {
             bool name = grid.Columns.Count == 0;
             var column = new DataGridViewTextBoxColumn
@@ -265,11 +265,10 @@ namespace DiskIoMonitor
                 SortMode = DataGridViewColumnSortMode.Programmatic
             };
             var alignment = name ? DataGridViewContentAlignment.MiddleLeft : DataGridViewContentAlignment.MiddleRight;
-            var padding = new Padding(name ? Px(18) : 0, 0, name ? 0 : Px(12), 0);
+            var padding = new Padding(name ? Px(5) : 0, 0, name ? 0 : Px(11), 0);
             column.HeaderCell.Style.Alignment = column.DefaultCellStyle.Alignment = alignment;
             column.DefaultCellStyle.Padding = padding;
             if (name) column.HeaderCell.Style.Padding = padding;
-            column.DefaultCellStyle.ForeColor = color;
             grid.Columns.Add(column);
         }
 
@@ -289,17 +288,20 @@ namespace DiskIoMonitor
             }
         }
 
-        void PaintRate(object sender, DataGridViewCellPaintingEventArgs e)
+        void CellToolTip(object sender, DataGridViewCellToolTipTextNeededEventArgs e)
         {
-            if (e.ColumnIndex != 2 || e.RowIndex < 0 || e.RowIndex >= visible.Count || peak == 0) return;
-            double rate = visible[e.RowIndex].TotalRate;
-            if (rate == 0 || (e.State & DataGridViewElementStates.Selected) != 0) return;
-            e.PaintBackground(e.ClipBounds, false);
-            var bar = Rectangle.Inflate(e.CellBounds, -Px(5), -Px(5));
-            bar.Width = Math.Max(Px(2), (int)(bar.Width * rate / peak));
-            using (var brush = new SolidBrush(Color.FromArgb(229, 239, 255))) e.Graphics.FillRectangle(brush, bar);
-            e.PaintContent(e.ClipBounds);
-            e.Handled = true;
+            if ((e.ColumnIndex != 5 && e.ColumnIndex != 6) || e.RowIndex < 0 || e.RowIndex >= visible.Count) return;
+            long created = visible[e.RowIndex].Created;
+            if (created <= 0 || !sample.TimeUtc.HasValue) return;
+
+            DateTime start = DateTime.FromFileTimeUtc(created);
+            TimeSpan elapsed = sample.TimeUtc.Value - start;
+            string duration = elapsed < TimeSpan.Zero ? "—" :
+                elapsed.TotalDays >= 1 ? string.Format("{0} 天 {1} 小时 {2} 分钟", elapsed.Days, elapsed.Hours, elapsed.Minutes) :
+                elapsed.TotalHours >= 1 ? string.Format("{0} 小时 {1} 分钟", elapsed.Hours, elapsed.Minutes) :
+                elapsed.TotalMinutes >= 1 ? string.Format("{0} 分钟 {1} 秒", elapsed.Minutes, elapsed.Seconds) :
+                elapsed.Seconds + " 秒";
+            e.ToolTipText = string.Format("启动时间：{0:yyyy-MM-dd HH:mm:ss}\r\n已运行：{1}", start.ToLocalTime(), duration);
         }
 
         void SortByColumn(object sender, DataGridViewCellMouseEventArgs e)
@@ -337,7 +339,7 @@ namespace DiskIoMonitor
             int first = toTop ? 0 : grid.FirstDisplayedScrollingRowIndex;
             string filter = filterBox.Text.Trim();
             visible.Clear();
-            read = write = peak = 0;
+            read = write = 0;
             measured = active = 0;
             foreach (Row row in sample.Rows.Values)
             {
@@ -346,7 +348,6 @@ namespace DiskIoMonitor
                 visible.Add(row);
                 read += row.ReadRate;
                 write += row.WriteRate;
-                peak = Math.Max(peak, row.TotalRate);
                 if (row.Valid) measured++;
                 if (row.TotalRate > 0) active++;
             }
@@ -358,7 +359,7 @@ namespace DiskIoMonitor
             if (first >= 0 && first < visible.Count && first != grid.FirstDisplayedScrollingRowIndex)
                 grid.FirstDisplayedScrollingRowIndex = first;
             grid.Invalidate();
-            Invalidate();
+            UpdateStatus();
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -373,10 +374,10 @@ namespace DiskIoMonitor
         {
             paused = !paused;
             generation++;
-            pauseButton.Text = paused ? "继续" : "暂停";
+            pauseButton.Text = paused ? "继续 (F6)" : "暂停 (F6)";
             timer.Enabled = !paused;
             reset = true;
-            Invalidate();
+            UpdateStatus();
             if (!paused) RefreshData();
         }
 
@@ -392,7 +393,7 @@ namespace DiskIoMonitor
                 if (IsDisposed || version != generation) return;
                 failed = next == null;
                 reset = failed;
-                if (failed) { Invalidate(true); return; }
+                if (failed) { UpdateStatus(); grid.Invalidate(); return; }
                 sample = next;
                 UpdateView(false);
             }
@@ -416,16 +417,18 @@ namespace DiskIoMonitor
             {
                 int pid = process.Id;
                 if (pid == 0) continue;
-                IoCounters counters;
-                long created;
-                if (!NativeMethods.TryRead(pid, out counters, out created))
-                {
-                    result.Denied++;
-                    continue;
-                }
                 string name;
                 try { name = process.ProcessName; }
-                catch (InvalidOperationException) { continue; }
+                catch (InvalidOperationException) { name = "未知进程"; }
+                catch (Win32Exception) { name = "未知进程"; }
+                IoCounters counters;
+                long created;
+                int error;
+                if (!NativeMethods.TryRead(pid, out counters, out created, out error))
+                {
+                    result.Failures.Add(new Failure { Pid = pid, Name = name, Error = error });
+                    continue;
+                }
                 var row = new Row
                 {
                     Pid = pid, Created = created, Ticks = Stopwatch.GetTimestamp(), Name = name,
@@ -435,7 +438,7 @@ namespace DiskIoMonitor
                 if (previous != null && previous.Rows.TryGetValue(pid, out old)) row.Measure(old);
                 result.Rows[pid] = row;
             }
-            result.Time = DateTime.Now.ToString("HH:mm:ss");
+            result.TimeUtc = DateTime.UtcNow;
             return result;
         }
 
@@ -458,21 +461,21 @@ namespace DiskIoMonitor
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
-            {
-                timer.Dispose();
-                titleFont.Dispose();
-                numberFont.Dispose();
-                boldFont.Dispose();
-            }
+            if (disposing) timer.Dispose();
             base.Dispose(disposing);
         }
 
         sealed class Sample
         {
             public readonly Dictionary<int, Row> Rows = new Dictionary<int, Row>();
-            public string Time;
-            public int Denied;
+            public readonly List<Failure> Failures = new List<Failure>();
+            public DateTime? TimeUtc;
+        }
+
+        struct Failure
+        {
+            public int Pid, Error;
+            public string Name;
         }
 
         sealed class Row
@@ -511,30 +514,37 @@ namespace DiskIoMonitor
         [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode)]
         public static extern IntPtr SetCue(IntPtr handle, int message, IntPtr showOnFocus, string text);
 
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll", SetLastError = true)]
         static extern IntPtr OpenProcess(uint processAccess, bool inheritHandle, int processId);
 
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool GetProcessIoCounters(IntPtr processHandle, out IoCounters ioCounters);
 
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool GetProcessTimes(IntPtr handle, out long creation, out long exit, out long kernel, out long user);
 
         [DllImport("kernel32.dll")]
         static extern bool CloseHandle(IntPtr handle);
 
-        public static bool TryRead(int pid, out IoCounters counters, out long created)
+        public static bool TryRead(int pid, out IoCounters counters, out long created, out int error)
         {
             const uint QueryLimitedInformation = 0x1000;
             counters = new IoCounters();
             created = 0;
+            error = 0;
             IntPtr handle = OpenProcess(QueryLimitedInformation, false, pid);
-            if (handle == IntPtr.Zero) return false;
+            if (handle == IntPtr.Zero)
+            {
+                error = Marshal.GetLastWin32Error();
+                return false;
+            }
             try
             {
                 long exit, kernel, user;
-                return GetProcessIoCounters(handle, out counters) &&
-                    GetProcessTimes(handle, out created, out exit, out kernel, out user);
+                if (GetProcessIoCounters(handle, out counters) &&
+                    GetProcessTimes(handle, out created, out exit, out kernel, out user)) return true;
+                error = Marshal.GetLastWin32Error();
+                return false;
             }
             finally { CloseHandle(handle); }
         }
