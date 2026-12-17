@@ -12,11 +12,16 @@ namespace DiskIoMonitor
     static class Program
     {
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
             NativeMethods.SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            if (args.Length == 2 && args[0] == "--tracker")
+            {
+                using (var form = new MainForm()) form.RunTracker(args[1]);
+                return;
+            }
             Application.Run(new MainForm());
         }
     }
@@ -29,7 +34,7 @@ namespace DiskIoMonitor
         }
     }
 
-    sealed class MainForm : Form
+    sealed partial class MainForm : Form
     {
         static readonly string[] Units = { "B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB" };
 
@@ -51,7 +56,7 @@ namespace DiskIoMonitor
         readonly ToolStripStatusLabel readRate = new ToolStripStatusLabel();
         readonly ToolStripStatusLabel writeRate = new ToolStripStatusLabel();
         Sample sample = new Sample();
-        int sortColumn = 2, generation;
+        int sortColumn = 5, generation;
         bool descending = true, paused, busy, failed, reset = true;
         double read, write;
         int active, measured;
@@ -64,7 +69,7 @@ namespace DiskIoMonitor
             AutoScaleMode = AutoScaleMode.None;
             SuspendLayout();
             Text = "ProcIOWatch";
-            ShowIcon = false;
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             Font = new Font("Microsoft YaHei UI", 9f);
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = SizeFromClientSize(new Size(Px(830), Px(380)));
@@ -115,16 +120,32 @@ namespace DiskIoMonitor
             grid.VirtualMode = true;
             grid.MultiSelect = false;
             grid.ScrollBars = ScrollBars.Vertical;
-            AddColumn("进程名称", 220, 140);
-            AddColumn("PID", 76, 70);
-            AddColumn("合计速率", 134, 112);
-            AddColumn("读取速率", 134, 112);
-            AddColumn("写入速率", 134, 112);
+            AddColumn("进程名称", 220, 132);
+            AddColumn("PID", 76, 66);
+            AddColumn("合计速率", 134, 108);
+            AddColumn("读取速率", 134, 108);
+            AddColumn("写入速率", 134, 108);
             AddColumn("累计读取", 122, 104);
             AddColumn("累计写入", 122, 104);
+            var action = new DataGridViewButtonColumn
+            {
+                HeaderText = "操作", Text = "跟踪", UseColumnTextForButtonValue = true,
+                SortMode = DataGridViewColumnSortMode.NotSortable,
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None, Width = Px(68),
+                Resizable = DataGridViewTriState.False
+            };
+            action.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            action.DefaultCellStyle.Padding = new Padding(Px(4), 0, Px(4), 0);
+            grid.Columns.Add(action);
             grid.Columns[sortColumn].HeaderCell.SortGlyphDirection = SortOrder.Descending;
             grid.CellValueNeeded += CellValue;
             grid.CellToolTipTextNeeded += CellToolTip;
+            grid.CellContentClick += delegate(object sender, DataGridViewCellEventArgs e)
+            {
+                if (e.ColumnIndex != action.Index || e.RowIndex < 0 || e.RowIndex >= visible.Count) return;
+                Row target = visible[e.RowIndex];
+                ShowFiles(target.Pid, target.Created, false);
+            };
             grid.CellFormatting += delegate(object sender, DataGridViewCellFormattingEventArgs e)
             {
                 if (e.RowIndex >= 0 && e.RowIndex < visible.Count && e.ColumnIndex >= 2 && e.ColumnIndex <= 4)
@@ -207,7 +228,7 @@ namespace DiskIoMonitor
                 dialog.Text = "无法读取的进程 (" + snapshot.Failures.Count + ")";
                 dialog.AutoScaleMode = AutoScaleMode.None;
                 dialog.Font = Font;
-                dialog.ShowIcon = false;
+                dialog.Icon = Icon;
                 dialog.ShowInTaskbar = false;
                 dialog.StartPosition = FormStartPosition.CenterParent;
                 dialog.ClientSize = new Size(Px(490), Px(210));
@@ -306,7 +327,8 @@ namespace DiskIoMonitor
 
         void SortByColumn(object sender, DataGridViewCellMouseEventArgs e)
         {
-            if (e.Button != MouseButtons.Left || e.ColumnIndex < 0) return;
+            if (e.Button != MouseButtons.Left || e.ColumnIndex < 0 ||
+                grid.Columns[e.ColumnIndex].SortMode == DataGridViewColumnSortMode.NotSortable) return;
             grid.Columns[sortColumn].HeaderCell.SortGlyphDirection = SortOrder.None;
             descending = sortColumn == e.ColumnIndex ? !descending : e.ColumnIndex >= 2;
             sortColumn = e.ColumnIndex;
@@ -461,7 +483,11 @@ namespace DiskIoMonitor
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) timer.Dispose();
+            if (disposing)
+            {
+                timer.Dispose();
+                DisconnectTracker();
+            }
             base.Dispose(disposing);
         }
 
@@ -515,16 +541,16 @@ namespace DiskIoMonitor
         public static extern IntPtr SetCue(IntPtr handle, int message, IntPtr showOnFocus, string text);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        static extern IntPtr OpenProcess(uint processAccess, bool inheritHandle, int processId);
+        internal static extern IntPtr OpenProcess(uint processAccess, bool inheritHandle, int processId);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        static extern bool GetProcessIoCounters(IntPtr processHandle, out IoCounters ioCounters);
+        internal static extern bool GetProcessIoCounters(IntPtr processHandle, out IoCounters ioCounters);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        static extern bool GetProcessTimes(IntPtr handle, out long creation, out long exit, out long kernel, out long user);
+        internal static extern bool GetProcessTimes(IntPtr handle, out long creation, out long exit, out long kernel, out long user);
 
         [DllImport("kernel32.dll")]
-        static extern bool CloseHandle(IntPtr handle);
+        internal static extern bool CloseHandle(IntPtr handle);
 
         public static bool TryRead(int pid, out IoCounters counters, out long created, out int error)
         {
