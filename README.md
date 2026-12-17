@@ -1,5 +1,7 @@
 # ProcIOWatch
 
+**简体中文** | [English](README.en.md)
+
 [下载最新版 Windows 程序](https://github.com/BearCubConstellation/ProcIOWatch/releases/latest/download/ProcIOWatch.exe) · [版本说明与 SHA-256 校验值](https://github.com/BearCubConstellation/ProcIOWatch/releases/latest)
 
 下载后直接运行 `ProcIOWatch.exe`，无需安装。需要 Windows 和 .NET Framework 4.5 或更高版本。
